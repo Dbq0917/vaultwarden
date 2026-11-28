@@ -1,4 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::LazyLock,
+};
 
 use chrono::{NaiveDateTime, Utc};
 
@@ -31,6 +35,48 @@ use crate::{
 };
 
 use super::{folders::FolderData, sends::SIZE_525_MB};
+
+/// Reservations for one owner serialize in this process before taking the database owner lock. The database lock
+/// remains the cross-process guard; this one also keeps SQLite from turning a contended write into an immediate
+/// `database table is locked` error.
+const ATTACHMENT_OWNER_LOCK_SHARDS: usize = 64;
+
+static ATTACHMENT_OWNER_LOCKS: LazyLock<[tokio::sync::Mutex<()>; ATTACHMENT_OWNER_LOCK_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| tokio::sync::Mutex::new(())));
+
+fn attachment_owner_lock(cipher: &Cipher) -> &'static tokio::sync::Mutex<()> {
+    let mut hasher = DefaultHasher::new();
+    if let Some(user_id) = &cipher.user_uuid {
+        0_u8.hash(&mut hasher);
+        user_id.hash(&mut hasher);
+    } else if let Some(org_id) = &cipher.organization_uuid {
+        1_u8.hash(&mut hasher);
+        org_id.hash(&mut hasher);
+    } else {
+        cipher.uuid.hash(&mut hasher);
+    }
+    let shards = u64::try_from(ATTACHMENT_OWNER_LOCK_SHARDS).expect("lock shard count fits in u64");
+    let shard = usize::try_from(hasher.finish() % shards).expect("lock shard fits in usize");
+    &ATTACHMENT_OWNER_LOCKS[shard]
+}
+
+fn attachment_owner_has_limit(cipher: &Cipher) -> bool {
+    if cipher.user_uuid.is_some() {
+        CONFIG.user_attachment_limit().is_some_and(|limit| limit > 0)
+    } else if cipher.organization_uuid.is_some() {
+        CONFIG.org_attachment_limit().is_some_and(|limit| limit > 0)
+    } else {
+        false
+    }
+}
+
+async fn attachment_owner_guard(cipher: &Cipher) -> Option<tokio::sync::MutexGuard<'static, ()>> {
+    if attachment_owner_has_limit(cipher) {
+        Some(attachment_owner_lock(cipher).lock().await)
+    } else {
+        None
+    }
+}
 
 pub fn routes() -> Vec<Route> {
     // Note that many routes have an `admin` variant; this seems to be
@@ -1629,17 +1675,20 @@ enum FileUploadType {
 
 /// Fails when `size` more bytes don't fit in the attachment storage of the cipher's owner.
 /// `size_adjust` credits bytes already counted as used, such as a v2 attachment's reserved record.
+///
+/// The owner lock taken here only lasts until the surrounding transaction ends, so this must be called in the same
+/// transaction as the attachment row change it guards.
 async fn check_attachment_space(cipher: &Cipher, size: i64, size_adjust: i64, conn: &DbConn) -> EmptyResult {
-    let (limit_kb, already_used) = if let Some(ref user_id) = cipher.user_uuid {
+    let limit_kb = if cipher.user_uuid.is_some() {
         let Some(limit_kb) = CONFIG.user_attachment_limit() else {
             return Ok(());
         };
-        (limit_kb, Attachment::size_by_user(user_id, conn).await)
-    } else if let Some(ref org_id) = cipher.organization_uuid {
+        limit_kb
+    } else if cipher.organization_uuid.is_some() {
         let Some(limit_kb) = CONFIG.org_attachment_limit() else {
             return Ok(());
         };
-        (limit_kb, Attachment::size_by_org(org_id, conn).await)
+        limit_kb
     } else {
         err!("Cipher is neither owned by a user nor an organization");
     };
@@ -1647,6 +1696,18 @@ async fn check_attachment_space(cipher: &Cipher, size: i64, size_adjust: i64, co
     if limit_kb == 0 {
         err!("Attachments are disabled")
     }
+
+    // Serialize reservations for this owner. The sum runs after the lock is acquired, so concurrent uploads cannot
+    // both reserve from the same old total.
+    Attachment::lock_owner(cipher, conn).await?;
+
+    let already_used = if let Some(ref user_id) = cipher.user_uuid {
+        Attachment::size_by_user(user_id, conn).await
+    } else if let Some(ref org_id) = cipher.organization_uuid {
+        Attachment::size_by_org(org_id, conn).await
+    } else {
+        err!("Cipher is neither owned by a user nor an organization");
+    };
 
     let Some(left) =
         limit_kb.checked_mul(1024).and_then(|l| l.checked_sub(already_used)).and_then(|l| l.checked_add(size_adjust))
@@ -1699,12 +1760,19 @@ async fn post_attachment_v2(
         err!("Max file size is 525 MB.")
     }
 
-    check_attachment_space(&cipher, file_size, 0, &conn).await?;
+    let _owner_guard = attachment_owner_guard(&cipher).await;
+    let attachment_id = conn
+        .transaction(async || {
+            check_attachment_space(&cipher, file_size, 0, &conn).await?;
 
-    let attachment_id = crypto::generate_attachment_id();
-    let attachment =
-        Attachment::new(attachment_id.clone(), cipher.uuid.clone(), data.file_name, file_size, Some(data.key));
-    attachment.save(&conn).await?;
+            let attachment_id = crypto::generate_attachment_id();
+            let attachment =
+                Attachment::new(attachment_id.clone(), cipher.uuid.clone(), data.file_name, file_size, Some(data.key));
+            attachment.save(&conn).await?;
+            Ok(attachment_id)
+        })
+        .await?;
+
     notify_attachment_created(&cipher, &headers, &conn, &nt).await;
 
     let url = format!("/ciphers/{}/attachment/{attachment_id}", cipher.uuid);
@@ -1769,8 +1837,6 @@ async fn save_attachment(
         Some(a) => a.file_size, // v2 API
     };
 
-    check_attachment_space(&cipher, size, size_adjust, &conn).await?;
-
     let file_id = match &attachment {
         Some(attachment) => attachment.id.clone(), // v2 API
         None => crypto::generate_attachment_id(),  // Legacy API
@@ -1790,39 +1856,57 @@ async fn save_attachment(
             err!("Invalid attachment size min")
         };
 
-        if (min_size..=max_size).contains(&size) {
-            if size != attachment.file_size {
-                // Update the attachment with the actual file size.
-                attachment.file_size = size;
-                attachment.save(&conn).await?;
-            }
-        } else {
+        if !(min_size..=max_size).contains(&size) {
             attachment.delete(&conn).await.ok();
             err!(format!("Attachment size mismatch (expected within [{min_size}, {max_size}], got {size})"));
         }
-    } else {
-        // Legacy API
-
-        // SAFETY: This value is only stored in the database and is not used to access the file system.
-        // As a result, the conditions specified by Rocket [0] are met and this is safe to use.
-        // [0]: https://docs.rs/rocket/latest/rocket/fs/struct.FileName.html#-danger-
-        let encrypted_filename = data.data.raw_name().map(|s| s.dangerous_unsafe_unsanitized_raw().to_string());
-
-        if encrypted_filename.is_none() {
-            err!("No filename provided")
-        }
-        if data.key.is_none() {
-            err!("No attachment key provided")
-        }
-        let attachment =
-            Attachment::new(file_id.clone(), cipher_id.clone(), encrypted_filename.unwrap(), size, data.key);
-        attachment.save(&conn).await?;
     }
 
-    save_temp_file(&PathType::Attachments, &format!("{cipher_id}/{file_id}"), data.data, true).await?;
+    let legacy_attachment = {
+        let _owner_guard = attachment_owner_guard(&cipher).await;
+        conn.transaction(async || {
+            check_attachment_space(&cipher, size, size_adjust, &conn).await?;
+
+            if let Some(attachment) = &mut attachment {
+                if size != attachment.file_size {
+                    // Update the reservation with the actual file size.
+                    attachment.file_size = size;
+                    attachment.save(&conn).await?;
+                }
+                Ok(None)
+            } else {
+                // Legacy API
+
+                // SAFETY: This value is only stored in the database and is not used to access the file system.
+                // As a result, the conditions specified by Rocket [0] are met and this is safe to use.
+                // [0]: https://docs.rs/rocket/latest/rocket/fs/struct.FileName.html#-danger-
+                let encrypted_filename = data.data.raw_name().map(|s| s.dangerous_unsafe_unsanitized_raw().to_string());
+
+                if encrypted_filename.is_none() {
+                    err!("No filename provided")
+                }
+                if data.key.is_none() {
+                    err!("No attachment key provided")
+                }
+                let attachment =
+                    Attachment::new(file_id.clone(), cipher_id.clone(), encrypted_filename.unwrap(), size, data.key);
+                attachment.save(&conn).await?;
+                Ok(Some(attachment))
+            }
+        })
+        .await?
+    };
+
+    if let Err(error) = save_temp_file(&PathType::Attachments, &format!("{cipher_id}/{file_id}"), data.data, true).await
+    {
+        if let Some(attachment) = &legacy_attachment {
+            attachment.delete(&conn).await.ok();
+        }
+        return Err(error);
+    }
 
     // With the v2 API, post_attachment_v2() already did this when it created the attachment record
-    if attachment.is_none() {
+    if legacy_attachment.is_some() {
         notify_attachment_created(&cipher, headers, &conn, &nt).await;
     }
 
@@ -2984,5 +3068,72 @@ mod custom_role_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod attachment_quota_tests {
+    use super::*;
+    use crate::{
+        api::notifications::{WS_USERS, WebSocketUsers},
+        auth::ClientIp,
+        db::{models::Device, test_db},
+    };
+    use std::sync::Arc;
+
+    async fn headers(conn: &DbConn, user_id: &UserId) -> Headers {
+        let user = User::find_by_uuid(user_id, conn).await.unwrap();
+        Headers {
+            host: "http://localhost".into(),
+            device: Device::new("test".to_owned().into(), user_id.clone(), "test".into(), 1),
+            user,
+            ip: ClientIp {
+                ip: "127.0.0.1".parse().unwrap(),
+            },
+        }
+    }
+
+    fn request() -> AttachmentRequestData {
+        AttachmentRequestData {
+            key: "key".into(),
+            file_name: "file".into(),
+            file_size: NumberOrString::Number(600),
+            admin_request: None,
+        }
+    }
+
+    #[test]
+    fn concurrent_v2_reservations_cannot_exceed_the_owner_limit() {
+        test_db::run_with_env(
+            async |db| {
+                assert_eq!(CONFIG.user_attachment_limit(), Some(1));
+
+                let conn = db.conn();
+                let mut user = User::new("quota@example.com", None);
+                user.save(&conn).await.unwrap();
+                let user_id = user.uuid.clone();
+                let mut cipher = Cipher::new(2);
+                cipher.name = "Cipher".into();
+                cipher.user_uuid = Some(user_id.clone());
+                cipher.save(&conn).await.unwrap();
+                let first_headers = headers(&conn, &user_id).await;
+                let second_headers = headers(&conn, &user_id).await;
+                drop(conn);
+
+                let rocket = rocket::build().manage(Arc::clone(&WS_USERS));
+                let notify = rocket.state::<Arc<WebSocketUsers>>().unwrap();
+                let (first, second) = tokio::join!(
+                    post_attachment_v2(cipher.uuid.clone(), Json(request()), first_headers, db.conn(), notify.into()),
+                    post_attachment_v2(cipher.uuid.clone(), Json(request()), second_headers, db.conn(), notify.into()),
+                );
+
+                assert_eq!(usize::from(first.is_ok()) + usize::from(second.is_ok()), 1);
+                let error = first.err().or_else(|| second.err()).unwrap();
+                assert!(error.to_string().contains("Attachment storage limit"));
+                let total = Attachment::size_by_user(&user_id, &db.conn()).await;
+                assert_eq!(total, 600);
+            },
+            &[("USER_ATTACHMENT_LIMIT", "1")],
+        );
     }
 }

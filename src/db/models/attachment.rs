@@ -12,13 +12,13 @@ use crate::{
     config::PathType,
     db::{
         DbConn,
-        schema::{attachments, ciphers},
+        schema::{attachments, ciphers, organizations, users},
     },
     error::MapResult,
 };
 use macros::IdFromParam;
 
-use super::{CipherId, OrganizationId, UserId};
+use super::{Cipher, CipherId, OrganizationId, UserId};
 
 #[derive(Identifiable, Queryable, Insertable, AsChangeset)]
 #[diesel(table_name = attachments)]
@@ -165,6 +165,34 @@ impl Attachment {
                 .expect("Error loading attachments")
         })
         .await
+    }
+
+    /// Locks the cipher owner's row until the current transaction ends.
+    ///
+    /// Quota checks and attachment writes for one owner must run under this lock, otherwise two uploads can both read
+    /// the same old total and reserve space past the limit.
+    pub async fn lock_owner(cipher: &Cipher, conn: &DbConn) -> EmptyResult {
+        if let Some(user_id) = cipher.user_uuid.clone() {
+            let filter_id = user_id.clone();
+            conn.run(move |conn| {
+                diesel::update(users::table.filter(users::uuid.eq(filter_id)))
+                    .set(users::uuid.eq(user_id))
+                    .execute(conn)
+                    .map_res("Error locking attachment owner")
+            })
+            .await
+        } else if let Some(org_id) = cipher.organization_uuid.clone() {
+            let filter_id = org_id.clone();
+            conn.run(move |conn| {
+                diesel::update(organizations::table.filter(organizations::uuid.eq(filter_id)))
+                    .set(organizations::uuid.eq(org_id))
+                    .execute(conn)
+                    .map_res("Error locking attachment owner")
+            })
+            .await
+        } else {
+            err!("Cipher is neither owned by a user nor an organization");
+        }
     }
 
     pub async fn size_by_user(user_uuid: &UserId, conn: &DbConn) -> i64 {
