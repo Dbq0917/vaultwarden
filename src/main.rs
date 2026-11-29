@@ -688,6 +688,13 @@ fn schedule_jobs(pool: db::DbPool) {
                 }));
             }
 
+            // Retry deleting attachment files whose removal failed after their database row was removed.
+            if !CONFIG.attachment_cleanup_schedule().is_empty() {
+                sched.add(Job::new(CONFIG.attachment_cleanup_schedule().parse().unwrap(), || {
+                    runtime.spawn(db::models::Attachment::purge_pending_deletes());
+                }));
+            }
+
             // Send email notifications about incomplete 2FA logins, which potentially
             // indicates that a user's master password has been compromised.
             if !CONFIG.incomplete_2fa_schedule().is_empty() {

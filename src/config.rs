@@ -600,6 +600,9 @@ make_config! {
         /// Trash purge schedule |> Cron schedule of the job that checks for trashed items to delete permanently.
         /// Defaults to daily. Set blank to disable this job.
         trash_purge_schedule:   String, false,  def,    "0 5 0 * * *".to_owned();
+        /// Attachment cleanup schedule |> Cron schedule of the job that retries deleting attachment files whose removal failed.
+        /// Defaults to hourly. Set blank to disable this job.
+        attachment_cleanup_schedule:   String, false,  def,    "0 15 * * * *".to_owned();
         /// Incomplete 2FA login schedule |> Cron schedule of the job that checks for incomplete 2FA logins.
         /// Defaults to once every minute. Set blank to disable this job.
         incomplete_2fa_schedule: String, false,  def,   "30 * * * * *".to_owned();
@@ -1347,6 +1350,10 @@ fn validate_config(cfg: &ConfigItems, on_update: bool) -> Result<(), Error> {
 
     if !cfg.trash_purge_schedule.is_empty() && cfg.trash_purge_schedule.parse::<Schedule>().is_err() {
         err!("`TRASH_PURGE_SCHEDULE` is not a valid cron expression")
+    }
+
+    if !cfg.attachment_cleanup_schedule.is_empty() && cfg.attachment_cleanup_schedule.parse::<Schedule>().is_err() {
+        err!("`ATTACHMENT_CLEANUP_SCHEDULE` is not a valid cron expression")
     }
 
     if !cfg.incomplete_2fa_schedule.is_empty() && cfg.incomplete_2fa_schedule.parse::<Schedule>().is_err() {

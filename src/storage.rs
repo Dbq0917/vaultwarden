@@ -1,5 +1,107 @@
 use std::sync::LazyLock;
 
+/// Serializes reads and writes of the pending-deletions ledger between request handlers and the cleanup job.
+static PENDING_DELETES_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Name, inside the data folder, of the ledger listing attachment files whose deletion from storage failed
+/// after their database row was already removed. The attachment cleanup job retries them, so they don't
+/// linger in storage forever.
+const PENDING_DELETES_LEDGER: &str = "pending_attachment_deletions";
+
+fn pending_deletes_operator() -> Result<opendal::Operator, crate::Error> {
+    crate::CONFIG.opendal_operator_for_path_type(&crate::config::PathType::Data)
+}
+
+async fn read_pending_deletes(operator: &opendal::Operator) -> Result<Vec<String>, crate::Error> {
+    match operator.read(PENDING_DELETES_LEDGER).await {
+        Ok(contents) => Ok(String::from_utf8_lossy(&contents.to_bytes())
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()),
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn write_pending_deletes(operator: &opendal::Operator, pending: &[String]) -> Result<(), crate::Error> {
+    if pending.is_empty() {
+        delete_file(operator, PENDING_DELETES_LEDGER).await?;
+    } else {
+        operator.write(PENDING_DELETES_LEDGER, format!("{}\n", pending.join("\n"))).await?;
+    }
+    Ok(())
+}
+
+/// Deletes a single file through the operator, treating an already missing file as deleted.
+pub(crate) async fn delete_file(operator: &opendal::Operator, path: &str) -> Result<(), opendal::Error> {
+    #[cfg(all(test, sqlite))]
+    if test_flag::FAIL_NEXT_DELETES
+        .try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |remaining| {
+            remaining.checked_sub(1)
+        })
+        .is_ok()
+    {
+        return Err(opendal::Error::new(opendal::ErrorKind::Unexpected, "storage delete failure injected by test"));
+    }
+
+    match operator.delete(path).await {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == opendal::ErrorKind::NotFound => {
+            debug!("File '{path}' already deleted.");
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Records an attachment file that could not be deleted, so the cleanup job retries it later instead of
+/// the file leaking, unaccounted for, in storage.
+pub(crate) async fn record_pending_delete(file_path: &str) {
+    let _guard = PENDING_DELETES_LOCK.lock().await;
+    let result = async {
+        let operator = pending_deletes_operator()?;
+        let mut pending = read_pending_deletes(&operator).await?;
+        pending.push(file_path.to_owned());
+        write_pending_deletes(&operator, &pending).await
+    }
+    .await;
+    if let Err(e) = result {
+        error!("Failed to record '{file_path}' in the pending deletions ledger: {e}");
+    }
+}
+
+/// Retries deleting the files recorded by [`record_pending_delete`], dropping from the ledger the ones
+/// that are gone and keeping the ones that still fail for the next run.
+pub(crate) async fn retry_pending_deletes(operator: &opendal::Operator) {
+    let _guard = PENDING_DELETES_LOCK.lock().await;
+    let result = async {
+        let ledger = pending_deletes_operator()?;
+        let pending = read_pending_deletes(&ledger).await?;
+        let mut remaining = Vec::new();
+        for file_path in pending {
+            match delete_file(operator, &file_path).await {
+                Ok(()) => info!("Deleted lingering attachment file '{file_path}'"),
+                Err(e) => {
+                    warn!("Failed to delete lingering attachment file '{file_path}': {e}");
+                    remaining.push(file_path);
+                }
+            }
+        }
+        write_pending_deletes(&ledger, &remaining).await
+    }
+    .await;
+    if let Err(e) = result {
+        error!("Failed to retry the pending attachment deletions: {e}");
+    }
+}
+
+#[cfg(all(test, sqlite))]
+pub(crate) mod test_flag {
+    /// Number of `delete_file` calls that should fail before storage deletes succeed again, for tests.
+    pub(crate) static FAIL_NEXT_DELETES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+}
+
 pub(crate) fn join_path(base: &str, child: &str) -> String {
     #[cfg(s3)]
     if s3::is_uri(base) {

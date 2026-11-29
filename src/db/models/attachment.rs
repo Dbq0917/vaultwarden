@@ -121,6 +121,8 @@ impl Attachment {
     }
 
     pub async fn delete(&self, conn: &DbConn) -> EmptyResult {
+        // Remove the database row first: when that fails the file is left untouched, so a stored
+        // attachment never points at a file that is already gone.
         conn.run(move |conn| {
             crate::util::retry(
                 || diesel::delete(attachments::table.filter(attachments::id.eq(&self.id))).execute(conn),
@@ -131,18 +133,28 @@ impl Attachment {
         })
         .await?;
 
-        let operator = CONFIG.opendal_operator_for_path_type(&PathType::Attachments)?;
+        // The row is gone, so the file no longer counts against quota nor shows up in listings. When its
+        // deletion fails, record it for the cleanup job to retry instead of leaving an orphan behind.
         let file_path = self.get_file_path();
-
-        if let Err(e) = operator.delete(&file_path).await {
-            if e.kind() == opendal::ErrorKind::NotFound {
-                debug!("File '{file_path}' already deleted.");
-            } else {
-                return Err(e.into());
-            }
+        let delete_result = match CONFIG.opendal_operator_for_path_type(&PathType::Attachments) {
+            Ok(operator) => crate::storage::delete_file(&operator, &file_path).await.map_err(crate::Error::from),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = delete_result {
+            warn!("Failed to delete attachment file '{file_path}': {e}; recorded for the cleanup job to retry");
+            crate::storage::record_pending_delete(&file_path).await;
         }
 
         Ok(())
+    }
+
+    /// Retries deleting the attachment files whose earlier deletion failed, so they don't keep occupying
+    /// storage. Runs from the scheduled attachment cleanup job.
+    pub async fn purge_pending_deletes() {
+        match CONFIG.opendal_operator_for_path_type(&PathType::Attachments) {
+            Ok(operator) => crate::storage::retry_pending_deletes(&operator).await,
+            Err(e) => error!("Failed to get the attachments operator for the cleanup job: {e}"),
+        }
     }
 
     pub async fn delete_all_by_cipher(cipher_uuid: &CipherId, conn: &DbConn) -> EmptyResult {
@@ -264,3 +276,85 @@ impl Attachment {
     IdFromParam,
 )]
 pub struct AttachmentId(pub String);
+
+#[cfg(all(test, sqlite))]
+mod tests {
+    use super::*;
+    use crate::{
+        crypto,
+        db::{
+            models::{Cipher, User},
+            test_db,
+        },
+        storage::test_flag,
+    };
+    use diesel::connection::SimpleConnection;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn failed_file_delete_leaves_a_retryable_trace() {
+        // Point the attachment storage and the pending-deletions ledger at a throwaway directory,
+        // passed to the isolated test process before CONFIG initializes there. The closure reads the
+        // folders back from CONFIG, because the child process gets its own copy of this dir.
+        let dir = std::env::temp_dir().join(format!("vaultwarden-attachment-test-{}", crate::util::get_uuid()));
+        let attachments_dir = dir.join("attachments");
+        let env = [("DATA_FOLDER", dir.to_str().unwrap()), ("ATTACHMENTS_FOLDER", attachments_dir.to_str().unwrap())];
+
+        test_db::run_with_env(&env, async |db| {
+            let conn = db.conn();
+            let mut user = User::new(&format!("{}@example.com", crate::util::get_uuid()), None);
+            user.password_hash = b"existing-account".to_vec();
+            user.save(&conn).await.unwrap();
+            let mut cipher = Cipher::new(2);
+            cipher.name = "Cipher".into();
+            cipher.user_uuid = Some(user.uuid.clone());
+            cipher.save(&conn).await.unwrap();
+
+            let ledger_path = std::path::Path::new(&CONFIG.data_folder()).join("pending_attachment_deletions");
+            let file_on_disk = |attachment: &Attachment| {
+                std::path::Path::new(&CONFIG.attachments_folder()).join(attachment.get_file_path())
+            };
+            let store_attachment = async |cipher_uuid: &CipherId| {
+                let attachment =
+                    Attachment::new(crypto::generate_attachment_id(), cipher_uuid.clone(), "file".into(), 4, None);
+                attachment.save(&conn).await.unwrap();
+                std::fs::create_dir_all(file_on_disk(&attachment).parent().unwrap()).unwrap();
+                std::fs::write(file_on_disk(&attachment), b"data").unwrap();
+                attachment
+            };
+
+            // The storage layer fails once: the row goes, the file stays and the ledger records it.
+            let attachment = store_attachment(&cipher.uuid).await;
+            test_flag::FAIL_NEXT_DELETES.store(1, Ordering::Relaxed);
+            attachment.delete(&conn).await.unwrap();
+            assert!(Attachment::find_by_id(&attachment.id, &conn).await.is_none());
+            assert_eq!(Attachment::size_by_user(&user.uuid, &conn).await, 0);
+            assert!(file_on_disk(&attachment).exists());
+            assert_eq!(std::fs::read_to_string(&ledger_path).unwrap().trim(), attachment.get_file_path());
+
+            // The cleanup job retries the recorded file and empties the ledger.
+            Attachment::purge_pending_deletes().await;
+            assert!(!file_on_disk(&attachment).exists());
+            assert!(!ledger_path.exists());
+
+            // When the database row can't be deleted, the file is left alone and nothing is recorded.
+            let attachment = store_attachment(&cipher.uuid).await;
+            conn.run(|c| {
+                c.batch_execute(
+                    "CREATE TRIGGER reject_delete BEFORE DELETE ON attachments \
+                     BEGIN SELECT RAISE(ABORT,'test failure'); END",
+                )
+            })
+            .await
+            .unwrap();
+            let result = attachment.delete(&conn).await;
+            conn.run(|c| c.batch_execute("DROP TRIGGER reject_delete")).await.unwrap();
+            assert!(result.is_err());
+            assert!(Attachment::find_by_id(&attachment.id, &conn).await.is_some());
+            assert!(file_on_disk(&attachment).exists());
+            assert!(!ledger_path.exists());
+        });
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
